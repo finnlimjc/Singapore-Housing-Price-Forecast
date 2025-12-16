@@ -1,0 +1,516 @@
+---
+title: "HDB Prices"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+date: "`r Sys.Date()`"
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+options(scipen = 999)
+set.seed(25261)
+```
+
+## Import Files
+```{r}
+library(boot)
+library(ggplot2)
+library(MASS)
+library(tidyverse)
+```
+
+```{r}
+df <- read.csv('HDB_train.csv')
+head(df)
+```
+
+```{r}
+summary(df)
+```
+
+```{r}
+colSums(is.na(df))
+```
+
+## Exploratory Data Analysis
+
+### Initial Feature Engineering
+```{r}
+#Convert Month to Categories and Create Quarters
+df$month_num <- factor(df$month_num, levels = sort(unique(df$month_num)))
+df$quarter <- as.factor(ceiling(as.integer(df$month_num) / 3))
+```
+
+For the towns, we need to simplify them to specific groups such as maturity and regions. To achieve this purpose, we will use the categorization done by PropertyGuru: https://www.propertyguru.com.sg/property-guides/ccr-ocr-rcr-region-singapore-ura-map-21045
+```{r}
+# Map towns to maturity
+maturity_map <- c(
+  "ANG MO KIO"     = "Mature",
+  "BEDOK"          = "Mature",
+  "BISHAN"         = "Mature",
+  "BUKIT BATOK"    = "Mature",
+  "BUKIT MERAH"    = "Mature",
+  "BUKIT PANJANG"  = "Non-mature",
+  "BUKIT TIMAH"    = "Mature",
+  "CENTRAL AREA"   = "Mature",
+  "CHOA CHU KANG"  = "Non-mature",
+  "GEYLANG"        = "Mature",
+  "CLEMENTI"       = "Mature",
+  "HOUGANG"        = "Non-mature",
+  "JURONG EAST"    = "Non-mature",
+  "JURONG WEST"    = "Non-mature",
+  "KALLANG/WHAMPOA"= "Mature",
+  "MARINE PARADE"  = "Mature",
+  "PASIR RIS"      = "Mature",
+  "PUNGGOL"        = "Non-mature",
+  "QUEENSTOWN"     = "Mature",
+  "SEMBAWANG"      = "Non-mature",
+  "SENGKANG"       = "Non-mature",
+  "SERANGOON"      = "Mature",
+  "TAMPINES"       = "Mature",
+  "TOA PAYOH"      = "Mature",
+  "WOODLANDS"      = "Non-mature",
+  "YISHUN"         = "Non-mature"
+)
+
+df$maturity <- as.factor(maturity_map[df$town])
+
+#Check if all are mapped
+setdiff(unique(df$town), names(maturity_map))
+``` 
+
+```{r}
+#Map towns to regions
+df <- df %>%
+  mutate(region = case_when(
+    town %in% c("ANG MO KIO", "BISHAN", "BUKIT MERAH", "BUKIT TIMAH",
+                "CENTRAL AREA", "GEYLANG", "KALLANG/WHAMPOA", 
+                "MARINE PARADE", "QUEENSTOWN", "TOA PAYOH")~"Central",
+
+    town %in% c("BEDOK", "PASIR RIS", "TAMPINES")~"East",
+
+    town %in% c("SEMBAWANG", "WOODLANDS", "YISHUN")~"North",
+
+    town %in% c("HOUGANG", "PUNGGOL", "SENGKANG", "SERANGOON")~"North-East",
+
+    town %in% c("BUKIT BATOK", "BUKIT PANJANG", "CHOA CHU KANG",
+                "CLEMENTI", "JURONG EAST", "JURONG WEST")~"West Region"
+  ))
+
+#Check if all are mapped
+unique(df$town[is.na(df$region)])
+
+df$region <- as.factor(df$region)
+```
+
+To classify the flat level, we will use the middle value. Additionally, we will create a column with classification labels where low floors are 1~4, middle floors are 5~8, high floors are 8~14, and all other floors are very high floors. 
+
+Source: https://www.propertyguru.com.sg/property-guides/high-floor-vs-low-floor-unit-which-is-better-45449
+```{r}
+#Extract list of numbers and get the average
+df$storey_mid <- str_extract_all(df$storey_range, "\\d+") |>
+  lapply(as.numeric) |>
+  sapply(mean)
+
+df$storey_group <- cut(df$storey_mid,
+                       breaks = c(0, 4, 8, 14, Inf),
+                       labels = c("Low", "Mid", "High", "Very High"),
+                       right = TRUE)
+
+df$storey_group <- factor(df$storey_group,
+                          levels = c("Low", "Mid", "High", "Very High"),
+                          ordered = TRUE)
+```
+
+```{r}
+#Convert Lease Years to Numeric
+to_years_decimal <- function(x) {
+  years <- as.numeric(str_extract(x, "\\d+")) #First sequence of digits
+  
+  #Find digits preceded by a space and followed by "month"
+  months <- as.numeric(str_extract(x, "(?<= )\\d+(?= month)"))
+  
+  months[is.na(months)] <- 0
+  return(years+months/12)
+}
+
+df$remaining_lease <- to_years_decimal(df$remaining_lease)
+```
+
+### Resale Price
+The kernel density plot of resale price shows a right-skewed distribution, which is expected for housing prices where most transactions cluster around mid-range values, while a smaller number of high-end flats drive the long right tail.To reduce this skewness and stabilize variance, a log transform of resale prices should be applied.
+```{r}
+ggplot(df, aes(x = resale_price)) +
+  geom_density(color="blue") +
+  labs(title = "Distribution of Resale Price", 
+       x = "Resale Price ($)", y = "Density") +
+  theme(axis.text.x = element_text(size = 8, angle = 45, hjust = 1)) +
+  theme_minimal()
+```
+
+### Flat Type
+Based on the flat type, Multi-Generation is small in counts as compared to other categories. We could combine Multi-Generation with Executive as they are both "premium" flats.
+
+```{r}
+ggplot(df, aes(x = flat_type)) +
+  geom_bar() +
+  labs(title = "Number of Units by Flat Type", 
+       x = "Flat Type", y = "Count") +
+  theme(axis.text.x = element_text(size = 8, angle = 45, hjust = 1))
+```
+
+However, the boxplots show that the distribution for floor area and resale price for Executive and Multi-Generation are not similar. Therefore, we cannot just lump them together.
+```{r}
+ggplot(df, aes(x=flat_type, y=floor_area_sqm)) + 
+  geom_boxplot() + 
+  labs(title = "Floor Area by Flat Type", 
+       x = "Flat Type", y = "Floor Area (sqm)") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1) )
+```
+
+```{r}
+ggplot(df, aes(x=flat_type, y=resale_price)) + 
+  geom_boxplot() + 
+  labs(title = "Resale Price by Flat Type", 
+       x = "Flat Type", y = "Resale Price ($)") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1) )
+```
+
+Since there is meaning to the order of the categories, we will set the flat type as ordinal categories.
+```{r}
+df$flat_type <- factor(df$flat_type,
+                       levels = c("1 ROOM", "2 ROOM", "3 ROOM", 
+                                  "4 ROOM", "5 ROOM", "EXECUTIVE",
+                                  "MULTI-GENERATION"),
+                       ordered = TRUE)
+unique(df$flat_type)
+```
+
+### Flat Model
+For the Flat Model, there is no clear classification available online on how each type relates to one another. Therefore, we have to investigate further by looking at the relation to the floor area and remaining lease.
+```{r}
+unique(df$flat_model)
+```
+
+```{r}
+flat_model_cnt <- table(df$flat_model)
+flat_model_cnt
+```
+
+From the plot, we can have those with numerous points as their own category, while combining the categories with little points, such as Premium, Maisonette, Special.
+```{r}
+ggplot(df, aes(x=floor_area_sqm, y=remaining_lease)) +
+  geom_point(alpha=0.6) +
+  facet_wrap(~flat_model) +
+  labs(title="Lease vs Floor Area across Flat Models",
+       x="Floor Area (sqm)", y="Remaining Lease (years)")
+```
+
+```{r}
+df$flat_model[df$flat_model %in% c("Maisonette", "Improved-Maisonette")] <- "Maisonette"
+
+df$flat_model[df$flat_model %in% c(
+  "Premium Apartment", "Premium Apartment Loft", "Premium Maisonette"
+)] <- "Premium"
+
+df$flat_model[df$flat_model %in% c(
+  "2-room", "3Gen", "DBSS", "Type S1", "Type S2"
+)] <- "Special"
+
+df$flat_model[df$flat_model %in% c(
+  "Model A", "Model A-Maisonette", "Model A2"
+)] <- "Model A"
+
+df$flat_model[df$flat_model %in% c("Multi Generation", "New Generation")] <- "Generation"
+
+unique(df$flat_model)
+```
+
+```{r}
+ggplot(df, aes(x=floor_area_sqm, y=remaining_lease)) +
+  geom_point(alpha=0.6) +
+  facet_wrap(~flat_model) +
+  labs(title ="Lease vs Floor Area across Flat Models",
+       x="Floor Area (sqm)", y="Remaining Lease (years)")
+```
+
+Since there is no clear ordering for the Flat Model, we will simply put them as factors.
+```{r}
+df$flat_model <- as.factor(df$flat_model)
+```
+
+### Floor Area
+The kernel density plot of floor area (sqm) shows a right-skewed distribution. Though most units are concentrated between roughly 70 and 120 sqm, there is a long tail extending beyond 200 sqm. This indicates that while the majority of flats have moderate sizes, there are a small number of very large flats. Therefore, a log-transform would be required.
+```{r}
+ggplot(df, aes(x = floor_area_sqm)) +
+  geom_density(color="blue") +
+  labs(title = "Distribution of Floor Area", 
+       x = "Floor Area (sqm)", y = "Density") +
+  theme(axis.text.x = element_text(size = 8, angle = 45, hjust = 1)) +
+  theme_minimal()
+```
+
+### Storey Range
+The boxplot indicate a clear positive convex relationship between storey range and resale price among HDB flats. This pattern suggests that buyers consistently value higher floors, likely due to better views and prestige.
+```{r}
+ggplot(df, aes(x = storey_range, y = resale_price)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  labs(title = "Resale Price by Storey Range",
+       x = "Storey Range",
+       y = "Resale Price") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+However, looking at the counts, the higher floors have very little samples. Small samples are more susceptible to random variation, meaning that a few extreme values can disproportionately influence the distribution, leading to potentially sensitive regression results.
+```{r}
+table(df$storey_range)
+```
+
+Meanwhile, when grouped into broader categories, the same pattern persists, with median prices rising progressively. Essentially, we traded off the finer details for a smoother representation and greater stability.
+```{r}
+ggplot(df, aes(x = storey_group, y = resale_price)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  labs(title = "Resale Price by Storey Group",
+       x = "Storey Group",
+       y = "Resale Price") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+### Time
+When examining the boxplots grouped by month and another by quarter, there appears to be no clear upward or downward trend in resale prices across time for any region. The medians and interquartile ranges remain relatively stable, and the wide spread of values within each time group suggests substantial variation
+```{r}
+ggplot(df, aes(x = quarter, y = resale_price)) +
+  geom_boxplot(fill = "lightblue", alpha = 0.6, outlier.size = 0.5) +
+  facet_wrap(~region, scales = "free_y") +
+  labs(title = "Resale Price by Month and Flat Model",
+       x = "Quarter", y = "Resale Price")
+```
+
+```{r}
+ggplot(df, aes(x = month_num, y = resale_price)) +
+  geom_boxplot(fill = "lightblue", alpha = 0.6, outlier.size = 0.5) +
+  facet_wrap(~region, scales = "free_y") +
+  labs(title = "Resale Price by Month and Flat Model",
+       x = "Month", y = "Resale Price")
+```
+
+However, when looking at both the monthly and quarterly median resale price plots by region, the pattern becomes clearer and there seems to be an upwards trend over time.
+```{r}
+ggplot(df, aes(x=month_num, y=resale_price, 
+               color=region, group=region)) +
+  stat_summary(fun=median, geom = "line", size = 1) +
+  labs(
+    title = "Monthly Median Resale Price by Region",
+    x = "Month", y = "Median Resale Price ($)", color = "Region"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+ggplot(df, aes(x=quarter, y=resale_price, 
+               color=region, group=region)) +
+  stat_summary(fun=median, geom = "line", size = 1) +
+  labs(
+    title = "Quarterly Median Resale Price by Region",
+    x = "Quarter", y = "Median Resale Price ($)", color = "Region"
+  ) +
+  theme_minimal()
+```
+
+### Linear Correlation
+Overall, resale price shows the strongest positive correlation with floor area (0.67), followed by storey level (0.36) and remaining lease (0.36). This suggests that bigger flats located on higher floors, and with longer leases tend to sell for more. In contrast, the relationships among the independent variables themselves are weak, implying limited multicollinearity between numeric predictors.
+```{r}
+feature_cols <- c("quarter", "month_num", "region", "maturity",
+                  "flat_type", "flat_model", "floor_area_sqm",
+                  "storey_mid", "storey_group", "remaining_lease",
+                  "resale_price")
+unscaled_df <- df[, feature_cols]
+
+rmat <- cor(unscaled_df[sapply(unscaled_df, is.numeric)])
+corrplot::corrplot.mixed(rmat, 
+                         upper = "ellipse", 
+                         lower = "number", 
+                         tl.pos = "lt",
+                         tl.cex = 0.8,
+                         number.cex = 0.6,
+                         cl.cex = 0.7,
+                         mar = c(1,0,2,0),
+                         main = "Correlation Matrix")
+```
+
+## Baseline Model
+### Feature Scaling
+Before we begin building our first model, we need to scale the data to avoid numeric features with larger scales dominating the model's calculations. Of which, we previously identified that Resale Price and Floor Area should be log-transformed.
+
+Meanwhile, given that most buildings in Singapore have a maximum lease of 99 years, we can use a min-max scaling technique on Remaining Lease.
+```{r}
+# Good to check that the max remaining lease is not an obscure figure
+max(unscaled_df$remaining_lease)
+```
+
+```{r}
+scaled_df <- unscaled_df %>%
+  mutate(
+    floor_area_sqm = log(floor_area_sqm),
+    remaining_lease = (remaining_lease - 0)/(99 - 0),
+    resale_price = log(resale_price)
+  )
+```
+
+### Model Development
+Through intuition, we know that everybody is willing to pay a higher price for a bigger house at a higher level in a mature estate and a convenient location, with a long remaining lease. 
+
+Moreover, based on our EDA, we also deduced that there is a positive relation between the median resale price and quarter. Hence, adding quarter as a feature could prove useful.
+
+Based on the summary, all variables are statistically significant. However, we can see that the coefficients for quarter is very small relative to the other variables. Therefore, it is possible that Quarter adds little value and can be removed.
+```{r}
+ols1 <- lm(resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + quarter + 
+             maturity, data=scaled_df)
+summary(ols1)
+```
+
+After removing Quarter, we see that the Adjusted R-squared went down from 0.8585 to 0.8537. A minimal decrease in return for a simpler model. 
+```{r}
+ols1 <- lm(resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + maturity, data=scaled_df)
+summary(ols1)
+```
+
+Looking at the VIF, there is no serious multicollinearity issue.
+```{r}
+car::vif(ols1)
+```
+
+Based on the line plot, we see that our model predicts resale prices accurately across most price ranges but starts to fall off at the upper range.This could be due to the outlier near the $1,600,000 mark.
+```{r}
+# Copy Dataframe
+ols1_df <- data.frame(scaled_df)
+ols1_df$pred_price <- exp(predict(ols1))
+
+ggplot(ols1_df, aes(x = exp(resale_price), y = pred_price)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Actual vs Predicted Resale Price",
+       x = "Actual Price", y = "Predicted Price") +
+  theme_minimal()
+```
+
+From the Student Residual plot, we can also see a few points outside the [-3, 3] band. Hence, we could remove them to see if there is any improvement in the results.
+```{r}
+ols1_zres <- studres(ols1)
+
+plot(fitted(ols1), ols1_zres, 
+     main = "Studentised Residual vs Fitted Plot",
+     xlab = "Fitted Values",
+     ylab = "Studentised Residuals",
+     pch = 19, col = "blue")
+
+abline(h = 3, col = "red", lwd = 2, lty = 2)
+abline(h = -3, col = "red", lwd = 2, lty = 2)
+abline(h = 0, col = "darkgrey")
+```
+
+```{r}
+# Remove outliers
+ols1_df <- ols1_df[-(which(abs(ols1_zres) > 3)), ]
+```
+
+Based on the summary, we note that our adjusted R-squared experienced a noticeable increase from 0.8537 to 0.8607.
+```{r}
+ols1_out <- lm(resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + maturity, data=ols1_df)
+summary(ols1_out)
+```
+
+We can take a step further by removing high leverage points as they can distort the coefficients.
+```{r}
+high_lev_pts <- function(model) {
+  lev <- hatvalues(model)
+  mean_lev <- mean(lev)
+  threshold <- 3 * mean_lev
+  return(which(lev > threshold))
+}
+
+lev_pts <- high_lev_pts(ols1_out)
+ols1_lev_df <- ols1_df[-lev_pts, ]
+```
+
+Based on the summary, even though the coefficients have changed very slightly, there is no improvement in the adjusted R-squared. Hence, this step is probably unnecessary for the intuitive model.
+```{r}
+ols1_lev <- lm(resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + maturity, data=ols1_lev_df)
+summary(ols1_lev)
+```
+
+### Cross Validation
+However, before we can make a proper judgement, we should apply k-fold cross validation to ensure robustness, where K=10.
+```{r}
+set.seed(25261)
+
+#Cross Validation Expects GLM object
+ols1_features <- resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + maturity
+
+ols1_glm <- glm(ols1_features, data=scaled_df, family = gaussian())
+ols1_out_glm <- glm(ols1_features, data=ols1_df, family = gaussian())
+ols1_lev_glm <- glm(ols1_features, data=ols1_lev_df, family = gaussian())
+
+ols1_test_mse <- cv.glm(scaled_df, ols1_glm, K=10)$delta[1]
+ols1_out_test_mse <- cv.glm(ols1_df, ols1_out_glm, K=10)$delta[1]
+ols1_lev_test_mse <- cv.glm(ols1_lev_df, ols1_lev_glm, K=10)$delta[1]
+```
+
+### Model Diagnostics
+The Outlier-removed model performs best across all evaluation metrics: (i) Highest Adjusted R-squared, (ii) Lowest AIC and BIC, and (iii) Lowest Train MSE. Though it loses in CV Test MSE compared to the Leverage-removed Model, the difference is marginal.
+```{r}
+#Compute MSE
+ols1_r_list <- list(ols1$residuals, ols1_out$residuals, ols1_lev$residuals)
+ols1_train_mse <- sapply(ols1_r_list, function(p) mean(p^2)) #Log Resale
+
+# Compare model fit stats (GLM has no R-squared)
+ols1_comp <- data.frame(
+  Original = c(summary(ols1)$adj.r.squared, AIC(ols1), BIC(ols1), 
+               ols1_train_mse[1], ols1_test_mse),
+  
+  Outlier = c(summary(ols1_out)$adj.r.squared, AIC(ols1_out), BIC(ols1_out), 
+              ols1_train_mse[2], ols1_out_test_mse),
+  
+  Leverage = c(summary(ols1_lev)$adj.r.squared, AIC(ols1_lev), BIC(ols1_lev),
+               ols1_train_mse[3], ols1_lev_test_mse)
+)
+
+rownames(ols1_comp) <- c("Adjusted R2", "AIC", "BIC", 
+                         "Train MSE", "CV Test MSE")
+ols1_comp
+```
+
+We see a strong positive relationship, indicating that the model predicts housing prices effectively. However, we also note that at higher price ranges, there is underestimation of very expensive properties. Overall, the pattern confirms that the model captures the main price dynamics for the most part.
+```{r}
+ols1_df$pred_price <- exp(predict(ols1_out))
+
+ggplot(ols1_df, aes(x = exp(resale_price), y = pred_price)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Actual vs Predicted Resale Price",
+       x = "Actual Price", y = "Predicted Price") +
+  theme_minimal()
+```
+
+The residual diagnostics indicate that the residuals are approximately normally distributed: (i) bell-shaped curve, (ii) Q–Q and P–P plots show points that lie near the 45° line, with only slight deviations at the tails.
+```{r}
+ols1_out_resdis = fitdistrplus::fitdist(resid(ols1_out), "norm")
+plot(ols1_out_resdis)
+```

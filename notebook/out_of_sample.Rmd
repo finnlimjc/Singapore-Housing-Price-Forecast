@@ -1,0 +1,54 @@
+---
+title: "HDB Prices (Out of Sample)"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+date: "`r Sys.Date()`"
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r}
+options(scipen = 999)
+set.seed(25261)
+```
+
+```{r}
+source("data_pipeline.R")
+
+train_df <- read.csv("HDB_train.csv")
+train_df <- data_pipeline(train_df)
+scaled_train_df <- scale_df(train_df)
+
+ols <- lm(resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + maturity, data=scaled_train_df)
+
+# Remove Outliers
+zres <- MASS::studres(ols)
+final_train_df <- scaled_train_df[-(which(abs(zres) > 3)), ]
+
+# Final Model
+ols <- lm(resale_price ~ floor_area_sqm + region +
+            remaining_lease + storey_group + maturity, data=final_train_df)
+```
+
+```{r}
+test_df <- read.csv("HDB_test.csv")
+test_df <- data_pipeline(test_df)
+scaled_test_df <- scale_df(test_df)
+
+actual_resale_price <-test_df$resale_price
+expected_resale_price <- exp(predict(ols, newdata = scaled_test_df))
+
+mse <- mean((actual_resale_price - expected_resale_price)^2)
+mse
+```
